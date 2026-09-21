@@ -1,4 +1,5 @@
 import express from "express";
+import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -37,12 +38,16 @@ async function evo(path, { method = "GET", body } = {}) {
 }
 
 // ---------- MCP server ----------
-const server = new McpServer({
-  name: "evolution-mcp",
-  version: "1.0.0",
-});
+// A fresh McpServer per session: the SDK's Protocol.connect() only accepts a
+// single transport per server instance, so each MCP session gets its own
+// server + transport pair.
+function createServer() {
+  const server = new McpServer({
+    name: "evolution-mcp",
+    version: "1.0.0",
+  });
 
-server.tool(
+  server.tool(
   "list_instances",
   "List all WhatsApp instances registered in Evolution API",
   {},
@@ -152,6 +157,9 @@ server.tool(
   }
 );
 
+  return server;
+}
+
 // ---------- HTTP transport ----------
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -172,32 +180,75 @@ function checkAuth(req, res, next) {
   return res.status(401).json({ error: "Unauthorized" });
 }
 
-let transport;
-app.post("/mcp", checkAuth, async (req, res) => {
-  if (!transport) {
-    transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-      onsessioninitialized: () => {},
-    });
-    await server.connect(transport);
+// One McpServer + Streamable HTTP transport per session, keyed by session id.
+// The SDK's Protocol.connect() only accepts a single transport per server, and
+// stateless transports cannot be reused across requests, so each initialize
+// gets a fresh server + transport pair.
+const sessions = new Map(); // sessionId -> { server, transport }
+
+async function handleMcpRequest(req, res) {
+  const sessionId = req.headers["mcp-session-id"];
+  if (sessionId && sessions.has(sessionId)) {
+    const { transport } = sessions.get(sessionId);
+    await transport.handleRequest(req, res, req.body);
+    return;
   }
-  await transport.handleRequest(req, res);
+  const server = createServer();
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: () => randomUUID(),
+    onsessioninitialized: (sid) => {
+      sessions.set(sid, { server, transport });
+    },
+  });
+  await server.connect(transport);
+  await transport.handleRequest(req, res, req.body);
+}
+
+app.post("/mcp", checkAuth, async (req, res) => {
+  try {
+    await handleMcpRequest(req, res);
+  } catch (err) {
+    console.error("[evolution-mcp] POST /mcp error:", err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err.message || "Internal error" });
+    }
+  }
 });
 
 app.get("/mcp", checkAuth, async (req, res) => {
-  if (!transport) {
+  const sessionId = req.headers["mcp-session-id"];
+  const session = sessionId ? sessions.get(sessionId) : undefined;
+  if (!session) {
     res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
-  await transport.handleRequest(req, res);
+  try {
+    await session.transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error("[evolution-mcp] GET /mcp error:", err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err.message || "Internal error" });
+    }
+  }
 });
 
 app.delete("/mcp", checkAuth, async (req, res) => {
-  if (!transport) {
+  const sessionId = req.headers["mcp-session-id"];
+  const session = sessionId ? sessions.get(sessionId) : undefined;
+  if (!session) {
     res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
-  await transport.handleRequest(req, res);
+  try {
+    await session.transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error("[evolution-mcp] DELETE /mcp error:", err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err.message || "Internal error" });
+    }
+  } finally {
+    sessions.delete(sessionId);
+  }
 });
 
 app.listen(PORT, () => {
